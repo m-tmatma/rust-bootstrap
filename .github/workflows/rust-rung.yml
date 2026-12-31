@@ -1,0 +1,187 @@
+# .github/workflows/rust-rung.yml
+# Reusable workflow that builds one Rust release from the previous one.
+# Called from rust-bootstrap.yml.
+name: rust-rung
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Rust version to build
+        type: string
+        required: true
+      from:
+        description: Version to use as stage0 (artifact name rust-<from>)
+        type: string
+        required: true
+      from_run_id:
+        description: Run ID, when using an artifact from another run
+        type: string
+        default: ""
+      final:
+        description: Set to true for the final version (builds up to stage 2)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  TRIPLE: x86_64-unknown-linux-gnu
+  # Official Rust release signing key
+  RUST_KEY_FPR: 108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      VERSION: ${{ inputs.version }}
+      FROM: ${{ inputs.from }}
+      FINAL: ${{ inputs.final }}
+    steps:
+      - name: Remove preinstalled Rust and unneeded files
+        run: |
+          rm -rf ~/.cargo ~/.rustup
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          hash -r
+          if command -v rustc cargo; then echo "::error::Preinstalled Rust is still present"; exit 1; fi
+          df -h /
+
+      - name: Install dependencies and add swap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config python3 libssl-dev zlib1g-dev zstd xz-utils
+          sudo fallocate -l 8G /swap-extra
+          sudo chmod 600 /swap-extra
+          sudo mkswap /swap-extra
+          sudo swapon /swap-extra
+
+      - name: Download stage0 (same run)
+        if: inputs.from_run_id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: rust-${{ inputs.from }}
+
+      - name: Download stage0 (another run)
+        if: inputs.from_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: rust-${{ inputs.from }}
+          run-id: ${{ inputs.from_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Extract stage0
+        run: |
+          mkdir stage0
+          tar --zstd -xf "rust-$FROM.tar.zst" -C stage0
+          rm "rust-$FROM.tar.zst"
+          stage0/bin/rustc -vV
+          stage0/bin/rustc --version | grep -F "rustc $FROM"
+          stage0/bin/cargo --version
+
+      - name: Download the source and verify its signature
+        run: |
+          base=https://static.rust-lang.org
+          src="rustc-$VERSION-src.tar.xz"
+          curl -fsSL --retry 3 -O "$base/dist/$src" -O "$base/dist/$src.asc"
+          curl -fsSL --retry 3 "$base/rust-key.gpg.ascii" | gpg --batch --import
+          gpg --batch --status-fd 1 --verify "$src.asc" "$src" | tee verify.txt
+          grep -E "^\[GNUPG:\] VALIDSIG .*$RUST_KEY_FPR" verify.txt
+          tar -xJf "$src"
+          rm "$src"
+
+      - name: Write bootstrap.toml
+        run: |
+          s0="$GITHUB_WORKSPACE/stage0"
+          cat > "rustc-$VERSION-src/bootstrap.toml" <<EOF
+          change-id = "ignore"
+
+          [build]
+          rustc = "$s0/bin/rustc"
+          cargo = "$s0/bin/cargo"
+          build = "$TRIPLE"
+          host = ["$TRIPLE"]
+          target = ["$TRIPLE"]
+          full-bootstrap = true
+          vendor = true
+          locked-deps = true
+          submodules = false
+          docs = false
+          extended = true
+          tools = ["cargo"]
+
+          [install]
+          prefix = "$GITHUB_WORKSPACE/out"
+          sysconfdir = "etc"
+
+          [llvm]
+          download-ci-llvm = false
+          ninja = true
+          targets = "X86"
+          experimental-targets = ""
+
+          [rust]
+          channel = "stable"
+          download-rustc = false
+          llvm-tools = false
+          EOF
+          # Skip LLD for intermediate versions. The final version keeps the official default (with LLD)
+          if [ "$FINAL" != true ]; then
+            echo 'lld = false' >> "rustc-$VERSION-src/bootstrap.toml"
+          fi
+          cat >> "rustc-$VERSION-src/bootstrap.toml" <<'EOF'
+
+          [dist]
+          compression-formats = ["gz"]
+          compression-profile = "fast"
+          EOF
+          cat "rustc-$VERSION-src/bootstrap.toml"
+
+      - name: Build (network disabled)
+        run: |
+          stage=1
+          if [ "$FINAL" = true ]; then stage=2; fi
+          envs=("PATH=$PATH" "HOME=$HOME")
+          # Only the mrustc-built 1.90.0 needs to be told where its shared libraries are
+          if [ "$FROM" = 1.90.0 ]; then
+            envs+=("LD_LIBRARY_PATH=$GITHUB_WORKSPACE/stage0/lib:$GITHUB_WORKSPACE/stage0/lib/rustlib/$TRIPLE/lib")
+          fi
+          cd "rustc-$VERSION-src"
+          # Run without network access so that any attempt to download binaries fails
+          sudo unshare --net sudo -u "$USER" env "${envs[@]}" \
+            python3 x.py install --stage "$stage" -j "$(nproc)"
+
+      - name: Smoke test
+        run: |
+          rm -rf stage0
+          out/bin/rustc --version | grep -F "rustc $VERSION"
+          out/bin/cargo --version
+          mkdir smoke
+          echo 'fn main() { println!("hello from {}", env!("V")); }' > smoke/main.rs
+          V="$VERSION" out/bin/rustc -O smoke/main.rs -o smoke/hello
+          smoke/hello | grep -Fx "hello from $VERSION"
+
+      - name: Package
+        run: tar --zstd -cf "rust-$VERSION.tar.zst" -C out .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-${{ inputs.version }}
+          path: rust-${{ inputs.version }}.tar.zst
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Show system state on failure
+        if: failure()
+        run: |
+          df -h /
+          free -h
+          sudo dmesg | grep -i -E 'out of memory|oom' | tail || true

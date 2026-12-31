@@ -1,0 +1,317 @@
+# .github/workflows/rust-bootstrap.yml
+# Bootstrap Rust from mrustc (written in C++), without using any Rust binaries.
+#
+#   prepare ─┬─ llvm ── mrustc-rustc ─┬─ seed (1.90.0) ── 1.91.1 ── … ── 1.101.0
+#            └─ mrustc-cargo ─────────┘
+name: rust-bootstrap
+
+on:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Continue up to 1.101.0 (stops at 1.90.0 when off)
+        type: boolean
+        default: false
+      seed_run_id:
+        description: Run ID of an earlier run, to reuse the 1.90.0 it built
+        type: string
+        default: ""
+  push:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # mrustc v0.12.0
+  MRUSTC_COMMIT: 2d14b09a7e75166bec4413f48f61e3b3cd4de8ca
+  # Official Rust release signing key
+  RUST_KEY_FPR: 108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE
+  TRIPLE: x86_64-unknown-linux-gnu
+  # The variables below are read by the mrustc Makefiles
+  RUSTC_VERSION: 1.90.0
+  MRUSTC_TARGET_VER: "1.90"
+  OUTDIR_SUF: -1.90.0
+  LLVM_TARGETS: X86
+  # Defer code generation to lower peak memory usage (same as build-1.90.0.sh)
+  MINICARGO_DEFER_CODEGEN: "1"
+  RUSTC_INSTALL_BINDIR: bin
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    if: inputs.seed_run_id == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download the 1.90.0 source and verify its signature
+        run: |
+          base=https://static.rust-lang.org
+          src="rustc-$RUSTC_VERSION-src.tar.gz"
+          curl -fsSL --retry 3 -O "$base/dist/$src" -O "$base/dist/$src.asc"
+          curl -fsSL --retry 3 "$base/rust-key.gpg.ascii" | gpg --batch --import
+          gpg --batch --status-fd 1 --verify "$src.asc" "$src" | tee verify.txt
+          grep -E "^\[GNUPG:\] VALIDSIG .*$RUST_KEY_FPR" verify.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustc-src
+          path: rustc-1.90.0-src.tar.gz
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  llvm:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: thepowersgang/mrustc
+          ref: ${{ env.MRUSTC_COMMIT }}
+          path: mrustc
+      - uses: actions/download-artifact@v8
+        with:
+          name: rustc-src
+          path: mrustc
+      - name: Install dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake python3 zlib1g-dev zstd
+      - name: Build LLVM
+        working-directory: mrustc
+        run: |
+          make RUSTCSRC
+          make -f minicargo.mk PARLEVEL="$(nproc)" "rustc-$RUSTC_VERSION-src/build/bin/llvm-config"
+      - name: Package only the needed files
+        working-directory: mrustc
+        run: |
+          b="rustc-$RUSTC_VERSION-src/build"
+          tar --zstd -cf ../llvm.tar.zst "$b/Makefile" "$b/bin/llvm-config" "$b/include" "$b"/lib/*.a
+      - uses: actions/upload-artifact@v7
+        with:
+          name: llvm
+          path: llvm.tar.zst
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  mrustc-rustc:
+    needs: [prepare, llvm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      # Lower this if the job runs out of memory
+      PARLEVEL: "3"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: thepowersgang/mrustc
+          ref: ${{ env.MRUSTC_COMMIT }}
+          path: mrustc
+      - uses: actions/download-artifact@v8
+        with:
+          name: rustc-src
+          path: mrustc
+      - uses: actions/download-artifact@v8
+        with:
+          name: llvm
+      - &mrustc_setup
+        name: Remove preinstalled Rust, install dependencies and add swap
+        run: |
+          rm -rf ~/.cargo ~/.rustup
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          hash -r
+          if command -v rustc cargo; then echo "::error::Preinstalled Rust is still present"; exit 1; fi
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config python3 patch perl libssl-dev libgit2-dev zlib1g-dev zstd
+          sudo fallocate -l 12G /swap-extra
+          sudo chmod 600 /swap-extra
+          sudo mkswap /swap-extra
+          sudo swapon /swap-extra
+      - name: Build mrustc and the standard library
+        working-directory: mrustc
+        run: |
+          make -j "$(nproc)"
+          make RUSTCSRC
+          tar --zstd -xf ../llvm.tar.zst
+          rm ../llvm.tar.zst
+          make -f minicargo.mk LIBS
+      - name: Build rustc with mrustc
+        working-directory: mrustc
+        run: |
+          make -f minicargo.mk "output-$RUSTC_VERSION/rustc"
+          "./output-$RUSTC_VERSION/rustc" --version
+          tar --zstd -cf ../mrustc-rustc.tar.zst bin/minicargo "output-$RUSTC_VERSION/rustc"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mrustc-rustc
+          path: mrustc-rustc.tar.zst
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  mrustc-cargo:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      PARLEVEL: "3"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: thepowersgang/mrustc
+          ref: ${{ env.MRUSTC_COMMIT }}
+          path: mrustc
+      - uses: actions/download-artifact@v8
+        with:
+          name: rustc-src
+          path: mrustc
+      - *mrustc_setup
+      - name: Build mrustc and the standard library
+        working-directory: mrustc
+        run: |
+          make -j "$(nproc)"
+          make RUSTCSRC
+          make -f minicargo.mk LIBS
+      - name: Build cargo with mrustc
+        working-directory: mrustc
+        env:
+          LIBGIT2_SYS_USE_PKG_CONFIG: "1"
+        run: |
+          make -f minicargo.mk "output-$RUSTC_VERSION/cargo"
+          "./output-$RUSTC_VERSION/cargo" --version
+          tar --zstd -cf ../mrustc-cargo.tar.zst "output-$RUSTC_VERSION/cargo"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mrustc-cargo
+          path: mrustc-cargo.tar.zst
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  # Rebuild rustc with the mrustc-built rustc to get a normally usable 1.90.0
+  seed:
+    needs: [llvm, mrustc-rustc, mrustc-cargo]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      PARLEVEL: "4"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: thepowersgang/mrustc
+          ref: ${{ env.MRUSTC_COMMIT }}
+          path: mrustc
+      - uses: actions/download-artifact@v8
+        with:
+          name: rustc-src
+          path: mrustc
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "{llvm,mrustc-*}"
+          merge-multiple: true
+      - *mrustc_setup
+      - name: Extract archives
+        working-directory: mrustc
+        run: |
+          make RUSTCSRC
+          for f in llvm mrustc-rustc mrustc-cargo; do
+            tar --zstd -xf "../$f.tar.zst"
+            rm "../$f.tar.zst"
+          done
+      - name: Rebuild rustc with rustc
+        run: make -C mrustc/run_rustc
+      - name: Make it relocatable and package it
+        run: |
+          prefix="mrustc/run_rustc/output-$RUSTC_VERSION/prefix"
+          # The original wrapper embeds absolute paths, so replace it with a relative-path version
+          cat > "$prefix/bin/rustc" <<'EOF'
+          #!/bin/sh
+          p=$(cd "$(dirname "$0")/.." && pwd)
+          LD_LIBRARY_PATH="$p/lib:$p/lib/rustlib/x86_64-unknown-linux-gnu/lib" exec "$p/bin/rustc_binary" "$@"
+          EOF
+          chmod +x "$prefix/bin/rustc"
+          mkdir seed
+          cp -a "$prefix/bin" "$prefix/lib" seed/
+          mv mrustc mrustc.moved
+          seed/bin/rustc --version | grep -F "rustc $RUSTC_VERSION"
+          seed/bin/cargo --version
+          echo 'fn main() { println!("ok"); }' > t.rs
+          seed/bin/rustc t.rs -o t
+          LD_LIBRARY_PATH="$PWD/seed/lib" ./t | grep -Fx ok
+          tar --zstd -cf "rust-$RUSTC_VERSION.tar.zst" -C seed .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-1.90.0
+          path: rust-1.90.0.tar.zst
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+  # ---- Step up one release at a time from here ----
+  # seed is skipped when seed_run_id is set, so every step needs !failure() && !cancelled()
+  r1_91:
+    needs: seed
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.91.1, from: 1.90.0, from_run_id: "${{ inputs.seed_run_id }}" }
+  r1_92:
+    needs: r1_91
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.92.0, from: 1.91.1 }
+  r1_93:
+    needs: r1_92
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.93.1, from: 1.92.0 }
+  r1_94:
+    needs: r1_93
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.94.1, from: 1.93.1 }
+  r1_95:
+    needs: r1_94
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.95.0, from: 1.94.1 }
+  r1_96:
+    needs: r1_95
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.96.1, from: 1.95.0 }
+  r1_97:
+    needs: r1_96
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.97.1, from: 1.96.1 }
+  r1_98:
+    needs: r1_97
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.98.1, from: 1.97.1 }
+  r1_99:
+    needs: r1_98
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.99.1, from: 1.98.1 }
+  r1_100:
+    needs: r1_99
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.100.1, from: 1.99.1 }
+  r1_101:
+    needs: r1_100
+    if: ${{ inputs.full && !failure() && !cancelled() }}
+    uses: ./.github/workflows/rust-rung.yml
+    with: { version: 1.101.0, from: 1.100.1, final: true }
