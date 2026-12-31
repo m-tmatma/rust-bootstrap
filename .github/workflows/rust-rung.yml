@@ -57,6 +57,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build pkg-config python3 libssl-dev zlib1g-dev zstd xz-utils
+          # The mrustc-built 1.90.0 is linked against Ubuntu's libLLVM
+          if [ "$FROM" = 1.90.0 ]; then sudo apt-get install -y libllvm20; fi
           sudo fallocate -l 8G /swap-extra
           sudo chmod 600 /swap-extra
           sudo mkswap /swap-extra
