@@ -33,8 +33,8 @@ env:
   MRUSTC_TARGET_VER: "1.90"
   OUTDIR_SUF: -1.90.0
   LLVM_TARGETS: X86
-  # Defer code generation to lower peak memory usage (same as build-1.90.0.sh)
-  MINICARGO_DEFER_CODEGEN: "1"
+  # Do not set MINICARGO_DEFER_CODEGEN: with parallel jobs, build scripts get linked
+  # before the code generation of their dependencies finishes
   RUSTC_INSTALL_BINDIR: bin
 
 defaults:
