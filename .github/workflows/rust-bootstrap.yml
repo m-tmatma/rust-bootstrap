@@ -131,6 +131,17 @@ jobs:
           if command -v rustc cargo; then echo "::error::Preinstalled Rust is still present"; exit 1; fi
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config python3 patch perl libssl-dev libgit2-dev zlib1g-dev zstd
+          # minicargo announces its jobserver as fifo:PATH, which make rejects before 4.4
+          # (Ubuntu 24.04 has 4.3). Drop that option so that OpenSSL can be built.
+          sudo tee /usr/local/bin/make > /dev/null <<'EOF'
+          #!/bin/sh
+          MAKEFLAGS=$(printf '%s' "$MAKEFLAGS" | sed 's/ *--jobserver-auth=fifo:[^ ]*//g')
+          export MAKEFLAGS
+          exec /usr/bin/make "$@"
+          EOF
+          sudo chmod +x /usr/local/bin/make
+          hash -r
+          test "$(command -v make)" = /usr/local/bin/make
           sudo fallocate -l 12G /swap-extra
           sudo chmod 600 /swap-extra
           sudo mkswap /swap-extra
