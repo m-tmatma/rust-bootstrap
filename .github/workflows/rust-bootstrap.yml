@@ -11,7 +11,7 @@ on:
       full:
         description: Continue up to 1.101.0 (stops at 1.90.0 when off)
         type: boolean
-        default: false
+        default: true
       seed_run_id:
         description: Run ID of an earlier run, to reuse the 1.90.0 it built
         type: string
