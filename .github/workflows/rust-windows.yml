@@ -13,9 +13,9 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Run ID of the rust-bootstrap run that has the rust-<from> artifact
+        description: Run ID that has the rust-<from> artifact (the newest one when empty)
         type: string
-        required: true
+        default: ""
       from:
         description: Linux version to start from (1.91.1 or later)
         type: string
@@ -28,6 +28,10 @@ on:
         description: Version to build for windows-msvc (the release after <cross>)
         type: string
         default: 1.101.0
+  # Only when this file changes, because the build takes hours
+  push:
+    paths:
+      - .github/workflows/rust-windows.yml
 
 permissions:
   contents: read
@@ -36,9 +40,10 @@ permissions:
 env:
   # Official Rust release signing key
   RUST_KEY_FPR: 108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE
-  FROM: ${{ inputs.from }}
-  CROSS: ${{ inputs.cross }}
-  VERSION: ${{ inputs.version }}
+  # A push has no inputs, so it uses the versions after the ||
+  FROM: ${{ inputs.from || '1.91.1' }}
+  CROSS: ${{ inputs.cross || '1.92.0' }}
+  VERSION: ${{ inputs.version || '1.93.1' }}
 
 defaults:
   run:
@@ -69,10 +74,24 @@ jobs:
           sudo mkswap /swap-extra
           sudo swapon /swap-extra
 
+      - name: Find the run that has stage0
+        id: stage0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=rust-$FROM&per_page=100" \
+              --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .workflow_run.id // empty')
+          fi
+          if [ -z "$RUN_ID" ]; then echo "::error::No run has the artifact rust-$FROM"; exit 1; fi
+          echo "Using rust-$FROM from run $RUN_ID"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@v8
         with:
-          name: rust-${{ inputs.from }}
-          run-id: ${{ inputs.run_id }}
+          name: rust-${{ env.FROM }}
+          run-id: ${{ steps.stage0.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Extract stage0
@@ -106,7 +125,8 @@ jobs:
           build = "x86_64-unknown-linux-gnu"
           host = ["x86_64-pc-windows-gnu"]
           target = ["x86_64-pc-windows-gnu"]
-          full-bootstrap = true
+          # true would build one more compiler, only to rebuild the standard library
+          full-bootstrap = false
           vendor = true
           locked-deps = true
           submodules = false
@@ -166,7 +186,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: rust-${{ inputs.cross }}-x86_64-pc-windows-gnu
+          name: rust-${{ env.CROSS }}-x86_64-pc-windows-gnu
           path: out
           retention-days: 30
           overwrite: true
@@ -199,7 +219,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: rust-${{ inputs.cross }}-x86_64-pc-windows-gnu
+          name: rust-${{ env.CROSS }}-x86_64-pc-windows-gnu
           path: ${{ env.WORK }}/stage0
 
       - name: Check stage0
@@ -244,7 +264,8 @@ jobs:
           build = "x86_64-pc-windows-gnu"
           host = ["x86_64-pc-windows-msvc"]
           target = ["x86_64-pc-windows-msvc"]
-          full-bootstrap = true
+          # true would build one more compiler, only to rebuild the standard library
+          full-bootstrap = false
           vendor = true
           locked-deps = true
           submodules = false
@@ -303,7 +324,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: rust-${{ inputs.version }}-x86_64-pc-windows-msvc
+          name: rust-${{ env.VERSION }}-x86_64-pc-windows-msvc
           path: ${{ env.WORK }}/out
           retention-days: 30
           overwrite: true
