@@ -70,6 +70,9 @@ jobs:
           curl -fsSL --retry 3 "$base/rust-key.gpg.ascii" | gpg --batch --import
           gpg --batch --status-fd 1 --verify "$src.asc" "$src" | tee verify.txt
           grep -E "^\[GNUPG:\] VALIDSIG .*$RUST_KEY_FPR" verify.txt
+          # clang's tests have symlinks to missing files, which can't be created on Windows
+          tar -xzf "$src" --exclude='*/src/llvm-project/clang/test'
+          touch "rustc-$RUSTC_VERSION-src/extracted"
           make OS=Windows_NT OUTDIR_SUF="-$RUSTC_VERSION" RUSTCSRC
           patch -p1 -d "rustc-$RUSTC_VERSION-src" < ../windows/patches/rustc-1.90.0-windows.patch
           make -f minicargo.mk OS=Windows_NT OUTDIR_SUF="-$RUSTC_VERSION" "rustc-$RUSTC_VERSION-src/mrustc-stdlib/Cargo.toml"
