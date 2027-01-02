@@ -443,7 +443,7 @@ index 3e5822e..dad4f90 100644
                      DEBUG("Trying implicit externs for " << name);
                      DEBUG(FmtLambda([&](std::ostream& os) { for(const auto& v : AST::g_implicit_crates) os << " " << v.first;}));
 diff --git a/src/trans/codegen_c.cpp b/src/trans/codegen_c.cpp
-index 77d82c3..1b865d6 100644
+index 77d82c3..9047df7 100644
 --- a/src/trans/codegen_c.cpp
 +++ b/src/trans/codegen_c.cpp
 @@ -293,6 +293,11 @@ namespace {
@@ -458,7 +458,24 @@ index 77d82c3..1b865d6 100644
                      ;
                  break;
              case Compiler::Msvc:
-@@ -965,6 +970,19 @@ namespace {
+@@ -600,6 +605,16 @@ namespace {
+                 break;
+             }
+ 
++            if( m_options.emulated_i128 && m_compiler == Compiler::Gcc && Target_GetCurSpec().m_arch.m_name == "x86_64" )
++            {
++                m_of
++                    << "static inline bool atomic_cxchg128(volatile void* slot, uint64_t* exp_lo, uint64_t* exp_hi, uint64_t new_lo, uint64_t new_hi) {"
++                    << " bool rv;"
++                    << " __asm__ __volatile__(\"lock cmpxchg16b %1\" : \"=@ccz\"(rv), \"+m\"(*(volatile struct { uint64_t v[2]; }*)slot), \"+a\"(*exp_lo), \"+d\"(*exp_hi) : \"b\"(new_lo), \"c\"(new_hi) : \"memory\");"
++                    << " return rv;"
++                    << " }\n"
++                    ;
++            }
+             if( m_options.emulated_i128 )
+             {
+                 m_of
+@@ -965,6 +980,19 @@ namespace {
                      if( TARGETVER_LEAST_1_90 )
                      {
                          m_of << "void __rust_no_alloc_shim_is_unstable_v2() {}\n";
@@ -478,7 +495,7 @@ index 77d82c3..1b865d6 100644
                      }
  
                      if( TARGETVER_LEAST_1_54 )
-@@ -1505,7 +1523,11 @@ namespace {
+@@ -1505,7 +1533,11 @@ namespace {
                      out_ss << "&";
                  }
                  else {
@@ -491,7 +508,7 @@ index 77d82c3..1b865d6 100644
                          out_ss << arg << " ";
                      }
                      else {
-@@ -1644,7 +1666,10 @@ namespace {
+@@ -1644,7 +1676,10 @@ namespace {
              switch(m_compiler)
              {
              case Compiler::Gcc:
@@ -503,7 +520,7 @@ index 77d82c3..1b865d6 100644
                  break;
              case Compiler::Msvc:
                  m_of << "__declspec(selectany) tTYPEID __typeid_" << Trans_Mangle(ty) << ";\n";
-@@ -2489,7 +2514,11 @@ namespace {
+@@ -2489,7 +2524,11 @@ namespace {
                  switch(m_compiler)
                  {
                  case Compiler::Gcc:
@@ -516,7 +533,7 @@ index 77d82c3..1b865d6 100644
                      break;
                  case Compiler::Msvc:
                      m_of << "__declspec(selectany) ";
-@@ -2912,7 +2941,16 @@ namespace {
+@@ -2912,7 +2951,16 @@ namespace {
                  switch(m_compiler)
                  {
                  case Compiler::Gcc:
@@ -534,7 +551,7 @@ index 77d82c3..1b865d6 100644
                      break;
                  case Compiler::Msvc:
                      // handled above
-@@ -5640,7 +5678,11 @@ namespace {
+@@ -5640,7 +5688,11 @@ namespace {
                          }
                          m_of << arg_mappings.at(f.index);
                      }
@@ -547,8 +564,25 @@ index 77d82c3..1b865d6 100644
                      m_of << ";\\n ";
                  }
                  if( (Target_GetCurSpec().m_arch.m_name == "x86" || Target_GetCurSpec().m_arch.m_name == "x86_64") && !se.options.att_syntax )
+@@ -6033,6 +6085,16 @@ namespace {
+                         break;
+                     }
+                     emit_lvalue(e.ret_val); m_of << "._0 = "; emit_param(e.args.at(1)); m_of << ";\n\t";
++                    // Not all MinGW distributions have libatomic, which GCC would call for this
++                    if( this->type_is_emulated_i128(params.m_types.at(0)) && Target_GetCurSpec().m_arch.m_name == "x86_64" )
++                    {
++                        emit_lvalue(e.ret_val); m_of << "._1 = atomic_cxchg128("; emit_param(e.args.at(0));
++                        m_of << ", &"; emit_lvalue(e.ret_val); m_of << "._0.lo";
++                        m_of << ", &"; emit_lvalue(e.ret_val); m_of << "._0.hi";
++                        m_of << ", "; emit_param(e.args.at(2)); m_of << ".lo";
++                        m_of << ", "; emit_param(e.args.at(2)); m_of << ".hi)";
++                        break;
++                    }
+                     emit_lvalue(e.ret_val); m_of << "._1 = atomic_compare_exchange_" << (is_weak ? "weak" : "strong") << "_explicit(";
+                         emit_atomic_cast(); emit_param(e.args.at(0));
+                         m_of << ", &"; emit_lvalue(e.ret_val); m_of << "._0";   // Expected (i.e. the check value)
 diff --git a/src/trans/target.cpp b/src/trans/target.cpp
-index b864d2b..75c1bd5 100644
+index b864d2b..53c7b0b 100644
 --- a/src/trans/target.cpp
 +++ b/src/trans/target.cpp
 @@ -421,6 +421,10 @@ namespace
@@ -558,7 +592,7 @@ index b864d2b..75c1bd5 100644
 +        // COFF objects are limited to 65k sections by default, `-ffunction-sections` exceeds that for larger crates
 +        // Also, executables default to a 2MB stack (vs 8MB on linux), and GCC 15+ default to C23 (where `()` means no arguments)
 +        // And, newer GCC versions assume that the result of pointer arithmetic (i.e. `wrapping_offset`) isn't NULL, so turn that off
-+        #define BACKEND_C_OPTS_MINGW  {"-std=gnu17", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-ffunction-sections", "-pthread", "-Wa,-mbig-obj"}, {"-Wl,--stack,67108864", "-Wl,--start-group"}, {"-Wl,--end-group", "-Wl,--gc-sections", "-l", "atomic"}
++        #define BACKEND_C_OPTS_MINGW  {"-std=gnu17", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-ffunction-sections", "-pthread", "-Wa,-mbig-obj"}, {"-Wl,--stack,67108864", "-Wl,--start-group"}, {"-Wl,--end-group", "-Wl,--gc-sections"}
          #define BACKEND_C_OPTS_GNU  {"-ffunction-sections", "-pthread"}, {"-Wl,--start-group"}, {"-Wl,--end-group", "-Wl,--gc-sections", "-l", "atomic"}
          // If there's a '/' or a '\' in the filename, open it as a path, otherwise assume it's a triple.
          if( target_name.find('/') != ::std::string::npos || target_name.find('\\') != ::std::string::npos )
