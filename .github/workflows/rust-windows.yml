@@ -28,6 +28,10 @@ on:
         description: Version to build for windows-msvc (the release after <cross>)
         type: string
         default: 1.101.0
+      rebuild_cross:
+        description: Cross-build <cross> even if an earlier run has it
+        type: boolean
+        default: false
   # Only when this file changes, because the build takes hours
   push:
     paths:
@@ -50,7 +54,31 @@ defaults:
     shell: bash
 
 jobs:
+  # The cross-build takes an hour and a half, so reuse the one from an earlier run if there
+  # is one. After changing the cross job, run with rebuild_cross or delete that artifact.
+  find-cross:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      - name: Find an earlier cross-build
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.rebuild_cross }}
+        run: |
+          run_id=
+          if [ "$REBUILD" != true ]; then
+            run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=rust-$CROSS-x86_64-pc-windows-gnu&per_page=100" \
+              --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .workflow_run.id // empty')
+          fi
+          echo "Earlier run with $CROSS for windows-gnu: ${run_id:-none}"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
   cross:
+    needs: find-cross
+    if: needs.find-cross.outputs.run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:
@@ -200,7 +228,11 @@ jobs:
           sudo dmesg | grep -i -E 'out of memory|oom' | tail || true
 
   msvc:
-    needs: cross
+    needs: [find-cross, cross]
+    # cross is skipped when an earlier cross-build is reused
+    if: >-
+      !cancelled() && needs.find-cross.result == 'success' &&
+      (needs.cross.result == 'success' || needs.cross.result == 'skipped')
     runs-on: windows-2022
     timeout-minutes: 355
     steps:
@@ -221,6 +253,8 @@ jobs:
         with:
           name: rust-${{ env.CROSS }}-x86_64-pc-windows-gnu
           path: ${{ env.WORK }}/stage0
+          run-id: ${{ needs.find-cross.outputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
 
       - name: Check stage0
         run: |
@@ -245,12 +279,14 @@ jobs:
           curl -fsSL --retry 3 "$base/rust-key.gpg.ascii" | gpg --batch --import
           gpg --batch --status-fd 1 --verify "$src.asc" "$src" | tee verify.txt
           grep -E "^\[GNUPG:\] VALIDSIG .*$RUST_KEY_FPR" verify.txt
-          # The excluded directories are not needed, and hold symlinks that tar cannot create
-          # on Windows
+          # These are not needed, and are or hold symlinks that tar cannot create on Windows.
+          # Keep the rest of mlgo-utils, because LLVM's CMakeLists.txt adds that directory.
           mkdir src
           tar -xzf "$src" -C src --strip-components=1 \
             --exclude='*/src/llvm-project/clang/test' \
-            --exclude='*/src/llvm-project/llvm/utils/mlgo-utils'
+            --exclude='*/src/llvm-project/llvm/utils/mlgo-utils/extract_ir.py' \
+            --exclude='*/src/llvm-project/llvm/utils/mlgo-utils/make_corpus.py' \
+            --exclude='*/src/llvm-project/llvm/utils/mlgo-utils/combine_training_corpus.py'
           rm "$src"
 
       - name: Write bootstrap.toml
