@@ -332,6 +332,10 @@ jobs:
           EOF
 
       - name: Build (Rust download servers blocked)
+        env:
+          # rustc_llvm gets its C++ flags from the llvm-config of the build host. That is
+          # windows-gnu, so they are GCC flags, which cl.exe ignores. These are the same for MSVC.
+          CXXFLAGS_x86_64_pc_windows_msvc: -std:c++17 -EHs-c- -GR-
         run: |
           # The runner needs the network, so only block the servers that have Rust binaries
           for h in static.rust-lang.org ci-artifacts.rust-lang.org crates.io index.crates.io static.crates.io; do
