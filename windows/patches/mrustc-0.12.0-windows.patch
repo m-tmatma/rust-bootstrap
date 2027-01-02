@@ -1,0 +1,616 @@
+diff --git a/script-overrides/stable-1.90.0-windows/build_compiler_builtins.txt b/script-overrides/stable-1.90.0-windows/build_compiler_builtins.txt
+new file mode 100644
+index 0000000..d5a7b4a
+--- /dev/null
++++ b/script-overrides/stable-1.90.0-windows/build_compiler_builtins.txt
+@@ -0,0 +1,4 @@
++cargo::rerun-if-changed=build.rs
++cargo::rerun-if-changed=configure.rs
++#cargo:compiler-rt=
++cargo:rustc-cfg=feature="mem-unaligned"
+diff --git a/script-overrides/stable-1.90.0-windows/build_libc.txt b/script-overrides/stable-1.90.0-windows/build_libc.txt
+new file mode 100644
+index 0000000..ffb7865
+--- /dev/null
++++ b/script-overrides/stable-1.90.0-windows/build_libc.txt
+@@ -0,0 +1 @@
++cargo:rustc-cfg=libc_const_extern_fn
+diff --git a/script-overrides/stable-1.90.0-windows/build_std.txt b/script-overrides/stable-1.90.0-windows/build_std.txt
+new file mode 100644
+index 0000000..4099525
+--- /dev/null
++++ b/script-overrides/stable-1.90.0-windows/build_std.txt
+@@ -0,0 +1 @@
++cargo:rustc-cfg=backtrace_in_libstd
+diff --git a/src/expand/codegen.cpp b/src/expand/codegen.cpp
+index 5796aaf..601e8fd 100644
+--- a/src/expand/codegen.cpp
++++ b/src/expand/codegen.cpp
+@@ -441,6 +441,7 @@ class CHandler_Link:
+             lex.getTokenCheck(TOK_PAREN_OPEN);
+             std::string lib_name;
+             bool emit = true;
++            bool is_raw_dylib = false;
+             AST::ExternBlock::Link  link;
+ 
+             while(lex.lookahead(0) != TOK_PAREN_CLOSE)
+@@ -458,7 +459,8 @@ class CHandler_Link:
+                     auto v = lex.getTokenCheck(TOK_STRING).str();
+                     if(v == "")
+                         ERROR(sp, E0000, "Empty `kind` on extern block #[link]");
+-                    // TODO: save and use the kind
++                    // TODO: save and use the other kinds
++                    is_raw_dylib = (v == "raw-dylib");
+                 }
+                 else if( key == "cfg" ) {
+                     emit &= check_cfg_stream(lex);
+@@ -470,6 +472,11 @@ class CHandler_Link:
+                         ERROR(sp, E0000, "Empty `modifiers` on extern block #[link]");
+                     // TODO: save and use the `modifiers` value
+                 }
++                else if( key == "import_name_type" ) {
++                    lex.getTokenCheck(TOK_EQUAL);
++                    lex.getTokenCheck(TOK_STRING);
++                    // Only meaningful for x86 raw-dylib
++                }
+                 else {
+                     TODO(sp, "Unknown attribute `#[link(" << key << ")]`");
+                 }
+@@ -478,6 +485,16 @@ class CHandler_Link:
+             }
+             if(link.lib_name == "")
+                 ERROR(sp, E0000, "No name in `#[link]`");
++            // `raw-dylib` names the DLL itself. No import library is generated here, so use the toolchain's one instead
++            if( is_raw_dylib )
++            {
++                auto& n = link.lib_name;
++                if( n.size() > 4 && (n.compare(n.size()-4, 4, ".dll") == 0 || n.compare(n.size()-4, 4, ".DLL") == 0) )
++                    n.resize(n.size() - 4);
++                // API sets for `WaitOnAddress` and friends, covered by `libsynchronization.a`
++                if( n.compare(0, 23, "api-ms-win-core-synch-l") == 0 )
++                    n = "synchronization";
++            }
+             if( emit )
+             {
+                 b->m_libraries.push_back(std::move(link));
+diff --git a/src/expand/include.cpp b/src/expand/include.cpp
+index 9b45060..6e35694 100644
+--- a/src/expand/include.cpp
++++ b/src/expand/include.cpp
+@@ -91,6 +91,8 @@ class CIncludeExpander:
+         try {
+             ParseState  ps;
+             ps.module = &mod;
++            ps.include_module = &mod;
++            ps.include_path = RcString::new_interned(file_path.c_str(), file_path.size());
+             DEBUG("Edition = " << crate.m_edition);
+             return box$( Lexer(file_path, crate.m_edition, ps) );
+         }
+diff --git a/src/expand/proc_macro.cpp b/src/expand/proc_macro.cpp
+index 1302ac5..6becdfc 100644
+--- a/src/expand/proc_macro.cpp
++++ b/src/expand/proc_macro.cpp
+@@ -21,6 +21,7 @@
+ # define NOMINMAX
+ # define NOGDI  // Don't include GDI functions (defines some macros that collide with mrustc ones)
+ # include <Windows.h>
++# undef CONST
+ #else
+ # include <unistd.h>    // read/write/pipe
+ # include <spawn.h>
+diff --git a/src/hir/from_ast.cpp b/src/hir/from_ast.cpp
+index cd330d1..69bdbba 100644
+--- a/src/hir/from_ast.cpp
++++ b/src/hir/from_ast.cpp
+@@ -5,6 +5,7 @@
+  * hir/from_ast.cpp
+  * - Constructs the HIR module tree from the AST module tree
+  */
++#include <algorithm>
+ #include "common.hpp"
+ #include "hir.hpp"
+ #include "main_bindings.hpp"
+@@ -2105,7 +2106,10 @@ void _add_mod_mac_item(::HIR::Module& mod, RcString name, ::HIR::Publicity is_pu
+             }
+             for(const auto& lib : e.m_libraries)
+             {
+-                g_crate_ptr->m_ext_libs.push_back( ::HIR::ExternLibrary { lib.lib_name } );
++                // Avoid duplicates, the `windows` crate has an extern block per function
++                auto& libs = g_crate_ptr->m_ext_libs;
++                if( std::none_of(libs.begin(), libs.end(), [&](const ::HIR::ExternLibrary& l){ return l.name == lib.lib_name; }) )
++                    libs.push_back( ::HIR::ExternLibrary { lib.lib_name } );
+             }
+             }
+         TU_ARMA(Impl, e) {
+diff --git a/src/hir_conv/constant_evaluation.cpp b/src/hir_conv/constant_evaluation.cpp
+index 039349b..e7ae2f4 100644
+--- a/src/hir_conv/constant_evaluation.cpp
++++ b/src/hir_conv/constant_evaluation.cpp
+@@ -2534,6 +2534,28 @@ namespace HIR {
+                     else
+                         throw Defer();
+                 }
++                else if( te->name == "size_of_val" ) {
++                    auto ty = local_state.monomorph_expand(te->params.m_types.at(0));
++                    size_t  size_val;
++                    if( ty.data().is_Slice() || ty == ::HIR::CoreType::Str ) {
++                        size_t  item_size = 1;
++                        if( const auto* se = ty.data().opt_Slice() ) {
++                            if( !Target_GetSizeOf(state.sp, this->resolve, se->inner, item_size) )
++                                throw Defer();
++                        }
++                        const unsigned ptr_bits = Target_GetPointerBits();
++                        auto len = local_state.get_lval(e.args.at(0).as_LValue()).slice(ptr_bits / 8).read_uint(state, ptr_bits);
++                        dst.write_uint(state, ptr_bits, len * U128(item_size));
++                    }
++                    else {
++                        // TODO: Other unsized types
++                        MIR_ASSERT(state, !ty.data().is_TraitObject(), "size_of_val on " << ty);
++                        if( !Target_GetSizeOf(state.sp, this->resolve, ty, size_val) )
++                            throw Defer();
++                        MIR_ASSERT(state, size_val != SIZE_MAX, "size_of_val on unsized " << ty);
++                        dst.write_uint(state, Target_GetPointerBits(), U128(size_val));
++                    }
++                }
+                 else if( te->name == "offset_of" ) {
+                     auto ty = local_state.monomorph_expand(te->params.m_types.at(0));
+                     size_t  val = state.intrinsic_offset_of(ty, e.args);
+diff --git a/src/hir_expand/static_borrow_constants.cpp b/src/hir_expand/static_borrow_constants.cpp
+index 5aaadd1..08e1412 100644
+--- a/src/hir_expand/static_borrow_constants.cpp
++++ b/src/hir_expand/static_borrow_constants.cpp
+@@ -1103,6 +1103,39 @@ namespace static_borrow_constants {
+             ::HIR::Visitor::visit_crate(crate);
+ 
+             // Once the crate is complete, add the newly created statics to the module tree
++            // - Add everything before evaluating anything, as evaluation can use items from other modules (via `const fn`s)
++            std::map<const HIR::Module*, std::vector<HIR::SimplePath> >  mod_paths;
++            for(auto& mod_list : m_new_statics)
++            {
++                auto& mod = *const_cast<HIR::Module*>(mod_list.first);
++                for(auto& new_static_pair : mod_list.second)
++                {
++                    auto& s = new_static_pair.data;
++                    mod_paths[&mod].push_back(new_static_pair.path);
++
++                    bool is_generic = s.m_params.is_generic();
++                    if( !is_generic )
++                    {
++                        s.m_value.m_state->stage = ::HIR::ExprState::Stage::Sbc;
++                    }
++                    auto name = new_static_pair.path.components().back();
++                    HIR::ValueItem  new_ent;
++                    if( new_static_pair.is_const )
++                    {
++                        HIR::Constant   c { std::move(s.m_params), std::move(s.m_type), std::move(s.m_value) };
++                        c.m_value_state = is_generic ? HIR::Constant::ValueState::Generic : HIR::Constant::ValueState::Unknown;
++                        new_ent = HIR::ValueItem(std::move(c));
++                    }
++                    else
++                    {
++                        new_ent = HIR::ValueItem(std::move(s));
++                    }
++                    mod.m_value_items.insert(std::make_pair( name, box$(HIR::VisEnt<HIR::ValueItem> {
++                        HIR::Publicity::new_none(), // Should really be private, but we're well after checking
++                        std::move(new_ent)
++                        })) );
++                }
++            }
+             for(auto& mod_list : m_new_statics)
+             {
+                 auto& mod = *const_cast<HIR::Module*>(mod_list.first);
+@@ -1149,40 +1182,30 @@ namespace static_borrow_constants {
+                     }
+                 } nvs { mod_path, mod, mod_list.second.size() };
+ 
+-                for(auto& new_static_pair : mod_list.second)
++                for(const auto& path : mod_paths[&mod])
+                 {
+                     Span    sp;
+-                    auto& new_static = new_static_pair.data;
+-
+-                    TRACE_FUNCTION_F("New static " << new_static_pair.path << new_static.m_params.fmt_args());
++                    auto& ent = mod.m_value_items.at(path.components().back())->ent;
++                    TRACE_FUNCTION_F("New static " << path);
+ 
+-                    if( !new_static.m_params.is_generic() )
++                    // NOTE: These may have already been evaluated, if they were used by an earlier item
++                    if( auto* s = ent.opt_Static() )
+                     {
+-                        new_static.m_value.m_state->stage = ::HIR::ExprState::Stage::Sbc;
+-                        new_static.m_value_res = ::HIR::Evaluator(sp, m_crate, nvs).evaluate_constant( new_static_pair.path, new_static.m_value, new_static.m_type.clone());
+-                        new_static.m_value_generated = true;
++                        if( !s->m_params.is_generic() && !s->m_value_generated )
++                        {
++                            s->m_value_res = ::HIR::Evaluator(sp, m_crate, nvs).evaluate_constant( path, s->m_value, s->m_type.clone());
++                            s->m_value_generated = true;
++                        }
+                     }
+-
+-                    struct H {
+-                        static HIR::Constant to_const(HIR::Static& s) {
+-                            HIR::Constant rv { std::move(s.m_params), std::move(s.m_type), std::move(s.m_value) };
+-                            if( s.m_value_generated ) {
+-                                rv.m_value_state = HIR::Constant::ValueState::Known;
+-                                rv.m_value_res = std::move(s.m_value_res);
+-                            }
+-                            else {
+-                                rv.m_value_state = HIR::Constant::ValueState::Generic;
+-                            }
+-                            return rv;
++                    else
++                    {
++                        auto& c = ent.as_Constant();
++                        if( c.m_value_state == HIR::Constant::ValueState::Unknown )
++                        {
++                            c.m_value_res = ::HIR::Evaluator(sp, m_crate, nvs).evaluate_constant( path, c.m_value, c.m_type.clone());
++                            c.m_value_state = HIR::Constant::ValueState::Known;
+                         }
+-                    };
+-                    auto new_ent = new_static_pair.is_const
+-                        ? HIR::ValueItem(H::to_const(new_static))
+-                        : HIR::ValueItem(std::move(new_static_pair.data));
+-                    mod.m_value_items.insert(std::make_pair( mv$(new_static_pair.path.components().back()), box$(HIR::VisEnt<HIR::ValueItem> {
+-                        HIR::Publicity::new_none(), // Should really be private, but we're well after checking
+-                        std::move(new_ent)
+-                        })) );
++                    }
+                 }
+             }
+         }
+diff --git a/src/hir_typeck/expr_cs.cpp b/src/hir_typeck/expr_cs.cpp
+index 366cf78..c993302 100644
+--- a/src/hir_typeck/expr_cs.cpp
++++ b/src/hir_typeck/expr_cs.cpp
+@@ -322,10 +322,15 @@ namespace {
+                     {
+                     case ::HIR::InferClass::Float:
+                         ERROR(sp, E0000, "Invalid cast to pointer from floating point literal");
+-                    case ::HIR::InferClass::Integer:
+-                        this->context.equate_types(sp, src_ty, ::HIR::TypeRef(::HIR::CoreType::Usize));
++                    case ::HIR::InferClass::Integer: {
++                        // `-1 as *mut T` - Use a signed type (so the negation is valid), this has the same result as the usual `i32`
++                        const auto* uniop = dynamic_cast<const ::HIR::ExprNode_UniOp*>(node.m_value.get());
++                        if( uniop && uniop->m_op == ::HIR::ExprNode_UniOp::Op::Negate )
++                            this->context.equate_types(sp, src_ty, ::HIR::TypeRef(::HIR::CoreType::Isize));
++                        else
++                            this->context.equate_types(sp, src_ty, ::HIR::TypeRef(::HIR::CoreType::Usize));
+                         this->m_completed = true;
+-                        break;
++                        break; }
+                     case ::HIR::InferClass::None:
+                         break;
+                     }
+diff --git a/src/macro_rules/eval.cpp b/src/macro_rules/eval.cpp
+index 60a5984..e751830 100644
+--- a/src/macro_rules/eval.cpp
++++ b/src/macro_rules/eval.cpp
+@@ -600,11 +600,12 @@ InterpolatedFragment Macro_HandlePatternCap(TokenStream& lex, MacroPatEnt::Type
+         case TOK_FLOAT:
+         case TOK_STRING:
+         case TOK_BYTESTRING:
++        case TOK_CSTRING:
+         case TOK_RWORD_TRUE:
+         case TOK_RWORD_FALSE:
+             break;
+         default:
+-            throw ParseError::Unexpected(lex, tok, {TOK_INTEGER, TOK_FLOAT, TOK_STRING, TOK_BYTESTRING, TOK_RWORD_TRUE, TOK_RWORD_FALSE});
++            throw ParseError::Unexpected(lex, tok, {TOK_INTEGER, TOK_FLOAT, TOK_STRING, TOK_BYTESTRING, TOK_CSTRING, TOK_RWORD_TRUE, TOK_RWORD_FALSE});
+         }
+         return InterpolatedFragment( TokenTree(lex.get_edition(), lex.get_hygiene(), tok) );
+     }
+@@ -1134,6 +1135,7 @@ namespace
+                     continue;
+                 return true;
+             case TOK_BYTESTRING:
++            case TOK_CSTRING:
+             case TOK_STRING:
+             case TOK_INTEGER:
+             case TOK_FLOAT:
+@@ -1297,6 +1299,7 @@ namespace
+             case TOK_FLOAT:
+             case TOK_STRING:
+             case TOK_BYTESTRING:
++            case TOK_CSTRING:
+             case TOK_RWORD_TRUE:
+             case TOK_RWORD_FALSE:
+                 lex.consume();
+@@ -2001,6 +2004,7 @@ namespace
+             case TOK_FLOAT:
+             case TOK_STRING:
+             case TOK_BYTESTRING:
++            case TOK_CSTRING:
+             case TOK_RWORD_TRUE:
+             case TOK_RWORD_FALSE:
+                 lex.consume();
+diff --git a/src/macro_rules/mod.cpp b/src/macro_rules/mod.cpp
+index e5372c7..68e7213 100644
+--- a/src/macro_rules/mod.cpp
++++ b/src/macro_rules/mod.cpp
+@@ -108,6 +108,7 @@ bool is_token_expr(eTokenType tt) {
+     case TOK_FLOAT:
+     case TOK_STRING:
+     case TOK_BYTESTRING:
++    case TOK_CSTRING:
+     case TOK_RWORD_TRUE:
+     case TOK_RWORD_FALSE:
+ 
+diff --git a/src/mir/cleanup.cpp b/src/mir/cleanup.cpp
+index 81be0fc..b40b4f5 100644
+--- a/src/mir/cleanup.cpp
++++ b/src/mir/cleanup.cpp
+@@ -424,9 +424,15 @@ namespace {
+         if(lit.get_reloc())
+         {
+             // Share logic with `Borrow` below, but wrap returned value in a cast op
+-            auto ty_borrow = ::HIR::TypeRef::new_borrow(te.type, te.inner.clone());
++            // - Always use a shared borrow, as that's the type of the address of a (non-`mut`) static
++            auto ty_borrow = ::HIR::TypeRef::new_borrow(::HIR::BorrowType::Shared, te.inner.clone());
+             auto rval = MIR_Cleanup_LiteralToRValue(state, mutator, lit, ty_borrow.clone(), params, mv$(path));
+             auto lval = mutator.in_temporary( mv$(ty_borrow), mv$(rval) );
++            if( te.type != ::HIR::BorrowType::Shared )
++            {
++                auto ty_ptr = ::HIR::TypeRef::new_pointer(::HIR::BorrowType::Shared, te.inner.clone());
++                lval = mutator.in_temporary( ty_ptr.clone(), ::MIR::RValue::make_Cast({ mv$(lval), ty_ptr.clone() }) );
++            }
+             return ::MIR::RValue::make_Cast({ mv$(lval), mv$(ty) });
+         }
+         else
+diff --git a/src/parse/root.cpp b/src/parse/root.cpp
+index 31b9777..800c44a 100644
+--- a/src/parse/root.cpp
++++ b/src/parse/root.cpp
+@@ -2491,6 +2491,15 @@ void Parse_Mod_Item(TokenStream& lex, AST::Module& mod, AST::AttributeList meta_
+     lex.parse_state().module = &mod;
+     lex.parse_state().parent_attrs = &meta_items;
+ 
++    if( lex.parse_state().include_module == &mod )
++    {
++        auto file_info = mod.m_file_info;
++        file_info.path = lex.parse_state().include_path.c_str();
++        file_info.controls_dir = true;
++        file_info.in_mod_block = false;
++        mod.add_item( Parse_Mod_Item_S(lex, file_info, mod.path(), mv$(meta_items)) );
++        return ;
++    }
+     mod.add_item( Parse_Mod_Item_S(lex, mod.m_file_info, mod.path(), mv$(meta_items)) );
+ }
+ 
+diff --git a/src/parse/tokenstream.hpp b/src/parse/tokenstream.hpp
+index 90d055c..b0e54ce 100644
+--- a/src/parse/tokenstream.hpp
++++ b/src/parse/tokenstream.hpp
+@@ -39,6 +39,10 @@ public:
+     const ::AST::Crate*  crate = nullptr;  // TODO: Remove this (needed for MetaItem)
+     ::AST::Module*  module = nullptr;
+     ::AST::AttributeList*   parent_attrs = nullptr;
++    // Set when parsing an `include!`d file - the module containing the invocation, and the path to the file
++    // - `mod foo;` in such files is relative to the included file
++    const ::AST::Module*    include_module = nullptr;
++    RcString    include_path;
+ 
+     ::AST::Module& get_current_mod() {
+         assert(this->module);
+diff --git a/src/rc_string.cpp b/src/rc_string.cpp
+index f4e98ed..de7d71c 100644
+--- a/src/rc_string.cpp
++++ b/src/rc_string.cpp
+@@ -236,14 +236,19 @@ namespace {
+         }
+     };
+ }
+-TieredSet   RcString_interned_strings;
++// NOTE: Created on first use, as this is used by the initialisers of globals in other files (which may run before this file's)
++static TieredSet& get_interned_strings()
++{
++    static TieredSet*   s_strings = new TieredSet();
++    return *s_strings;
++}
+ bool    RcString_interned_ordering_valid;
+ 
+ RcString RcString::new_interned(const char* s, size_t len)
+ {
+     if(len == 0)
+         return RcString();
+-    auto ret = RcString_interned_strings.lookup_or_add(StringView { s, len });
++    auto ret = get_interned_strings().lookup_or_add(StringView { s, len });
+     // Set interned and invalidate the cache if an insert happened
+     if(ret.second)
+     {
+@@ -260,7 +265,7 @@ Ordering RcString::ord_interned(const RcString& s) const
+     {
+         // Populate cache
+         unsigned i = 1;
+-        for(auto& e : RcString_interned_strings)
++        for(auto& e : get_interned_strings())
+             e.m_ptr->ordering = i++;
+         RcString_interned_ordering_valid = true;
+     }
+diff --git a/src/resolve/common.cpp b/src/resolve/common.cpp
+index 3e5822e..dad4f90 100644
+--- a/src/resolve/common.cpp
++++ b/src/resolve/common.cpp
+@@ -186,8 +186,9 @@ namespace {
+                     i += 1;
+                 } while( i < base_nodes.size() && base_nodes[base_nodes.size() - i].name().c_str()[0] == '#' );
+ 
+-                // If not found, and 2018 - look for a crate
+-                if( crate.m_edition >= AST::Edition::Rust2018 )
++                // If not found, look for a crate
++                // - For 2015, non-`use` paths can also refer to crates passed with `--extern`, but only once they've been loaded
++                if( crate.m_edition >= AST::Edition::Rust2018 || (AST::g_implicit_crates.count(name) && crate.m_extern_crates.count(AST::g_implicit_crates.at(name))) )
+                 {
+                     DEBUG("Trying implicit externs for " << name);
+                     DEBUG(FmtLambda([&](std::ostream& os) { for(const auto& v : AST::g_implicit_crates) os << " " << v.first;}));
+diff --git a/src/trans/codegen_c.cpp b/src/trans/codegen_c.cpp
+index 77d82c3..1b865d6 100644
+--- a/src/trans/codegen_c.cpp
++++ b/src/trans/codegen_c.cpp
+@@ -293,6 +293,11 @@ namespace {
+                     << "#include <string.h>\n"  // mem*
+                     << "#include <math.h>\n"  // round, ...
+                     << "#include <setjmp.h>\n"  // setjmp/jmp_buf
++                    // MinGW's default `setjmp` makes `longjmp` do a SEH unwind, which fails on these frames. A NULL frame disables that.
++                    << "#ifdef __MINGW32__\n"
++                    << "# undef setjmp\n"
++                    << "# define setjmp(b) _setjmp((b), NULL)\n"
++                    << "#endif\n"
+                     ;
+                 break;
+             case Compiler::Msvc:
+@@ -965,6 +970,19 @@ namespace {
+                     if( TARGETVER_LEAST_1_90 )
+                     {
+                         m_of << "void __rust_no_alloc_shim_is_unstable_v2() {}\n";
++
++                        // libstd references these, and (unlike ELF) PE linking requires symbols used by discarded sections to exist
++                        if( Target_GetCurSpec().m_family == "windows" && m_compiler == Compiler::Gcc )
++                        {
++                            for(const char* n : {
++                                "acosf128", "asinf128", "atanf128", "atan2f128", "cbrtf128", "coshf128", "erff128", "erfcf128",
++                                "expm1f128", "hypotf128", "lgammaf128_r", "log1pf128", "sinhf128", "tanf128", "tanhf128", "tgammaf128",
++                                })
++                            {
++                                m_of << "void mrustc_stub_" << n << "(void) asm(\"" << n << "\");\n";
++                                m_of << "void mrustc_stub_" << n << "(void) { abort(); }\n";
++                            }
++                        }
+                     }
+ 
+                     if( TARGETVER_LEAST_1_54 )
+@@ -1505,7 +1523,11 @@ namespace {
+                     out_ss << "&";
+                 }
+                 else {
+-                    if( is_windows && strchr(arg, ' ') == nullptr ) {
++                    if( use_arg_file && i >= arg_file_start && m_compiler == Compiler::Gcc ) {
++                        // GCC response files use unix-style quoting on all platforms (i.e. backslashes need to be escaped)
++                        out_ss << "\"" << FmtShell(arg, false) << "\" ";
++                    }
++                    else if( is_windows && strchr(arg, ' ') == nullptr ) {
+                         out_ss << arg << " ";
+                     }
+                     else {
+@@ -1644,7 +1666,10 @@ namespace {
+             switch(m_compiler)
+             {
+             case Compiler::Gcc:
+-                m_of << "tTYPEID __typeid_" << Trans_Mangle(ty) << " __attribute__((weak));\n";
++                if( Target_GetCurSpec().m_family == "windows" )
++                    m_of << "__attribute__((selectany)) tTYPEID __typeid_" << Trans_Mangle(ty) << " = {0};\n";
++                else
++                    m_of << "tTYPEID __typeid_" << Trans_Mangle(ty) << " __attribute__((weak));\n";
+                 break;
+             case Compiler::Msvc:
+                 m_of << "__declspec(selectany) tTYPEID __typeid_" << Trans_Mangle(ty) << ";\n";
+@@ -2489,7 +2514,11 @@ namespace {
+                 switch(m_compiler)
+                 {
+                 case Compiler::Gcc:
+-                    m_of << "__attribute__((weak)) ";
++                    // See the comment in `emit_function_proto`. (`selectany` is ignored by GCC after a declaration without it)
++                    if( Target_GetCurSpec().m_family == "windows" )
++                        m_of << "__attribute__((section(\".data$" << Trans_Mangle(p) << ",\\\"w\\\"\\n\\t.linkonce discard\\n#\"))) ";
++                    else
++                        m_of << "__attribute__((weak)) ";
+                     break;
+                 case Compiler::Msvc:
+                     m_of << "__declspec(selectany) ";
+@@ -2912,7 +2941,16 @@ namespace {
+                 switch(m_compiler)
+                 {
+                 case Compiler::Gcc:
+-                    m_of << "__attribute__((weak)) ";
++                    if( Target_GetCurSpec().m_family == "windows" ) {
++                        auto name = item.m_linkage.name != "" ? item.m_linkage.name : FMT(Trans_Mangle(p));
++                        // Weak definitions in PE objects don't satisfy references from other objects, so use a COMDAT
++                        // (i.e. `.linkonce`) section instead. GCC has no attribute for this on C functions, so inject the
++                        // directive via the section name (the trailing `#` comments out the flags added by GCC)
++                        m_of << "__attribute__((section(\".text$" << name << ",\\\"x\\\"\\n\\t.linkonce discard\\n#\"))) ";
++                    }
++                    else {
++                        m_of << "__attribute__((weak)) ";
++                    }
+                     break;
+                 case Compiler::Msvc:
+                     // handled above
+@@ -5640,7 +5678,11 @@ namespace {
+                         }
+                         m_of << arg_mappings.at(f.index);
+                     }
+-                    m_of << FmtGccAsm(l.trailing, escape_percent);
++                    // Windows `__fastfail` - LLVM accepts the `$$` immediate prefix in intel syntax, but GAS doesn't
++                    if( l.frags.empty() && !se.options.att_syntax && l.trailing == "int $$0x29" )
++                        m_of << "int 0x29";
++                    else
++                        m_of << FmtGccAsm(l.trailing, escape_percent);
+                     m_of << ";\\n ";
+                 }
+                 if( (Target_GetCurSpec().m_arch.m_name == "x86" || Target_GetCurSpec().m_arch.m_name == "x86_64") && !se.options.att_syntax )
+diff --git a/src/trans/target.cpp b/src/trans/target.cpp
+index b864d2b..75c1bd5 100644
+--- a/src/trans/target.cpp
++++ b/src/trans/target.cpp
+@@ -421,6 +421,10 @@ namespace
+     TargetSpec init_from_spec_name(const ::std::string& target_name)
+     {
+         // Options for all the fully-GNU environments
++        // COFF objects are limited to 65k sections by default, `-ffunction-sections` exceeds that for larger crates
++        // Also, executables default to a 2MB stack (vs 8MB on linux), and GCC 15+ default to C23 (where `()` means no arguments)
++        // And, newer GCC versions assume that the result of pointer arithmetic (i.e. `wrapping_offset`) isn't NULL, so turn that off
++        #define BACKEND_C_OPTS_MINGW  {"-std=gnu17", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-ffunction-sections", "-pthread", "-Wa,-mbig-obj"}, {"-Wl,--stack,67108864", "-Wl,--start-group"}, {"-Wl,--end-group", "-Wl,--gc-sections", "-l", "atomic"}
+         #define BACKEND_C_OPTS_GNU  {"-ffunction-sections", "-pthread"}, {"-Wl,--start-group"}, {"-Wl,--end-group", "-Wl,--gc-sections", "-l", "atomic"}
+         // If there's a '/' or a '\' in the filename, open it as a path, otherwise assume it's a triple.
+         if( target_name.find('/') != ::std::string::npos || target_name.find('\\') != ::std::string::npos )
+@@ -507,14 +511,14 @@ namespace
+         else if(target_name == "i586-pc-windows-gnu")
+         {
+             return TargetSpec {
+-                "windows", "windows", "gnu", {CodegenMode::Gnu11, true, "mingw32", BACKEND_C_OPTS_GNU},
++                "windows", "windows", "gnu", {CodegenMode::Gnu11, true, "mingw32", BACKEND_C_OPTS_MINGW},
+                 ARCH_X86
+             };
+         }
+         else if(target_name == "x86_64-pc-windows-gnu")
+         {
+             return TargetSpec {
+-                "windows", "windows", "gnu", {CodegenMode::Gnu11, false, "x86_64-w64-mingw32", BACKEND_C_OPTS_GNU},
++                "windows", "windows", "gnu", {CodegenMode::Gnu11, true /*false*/, "x86_64-w64-mingw32", BACKEND_C_OPTS_MINGW},
+                 ARCH_X86_64
+                 };
+         }
+@@ -730,7 +734,8 @@ void Target_SetCfg(const ::std::string& target_name)
+     Cfg_SetValue("target_pointer_width", FMT(g_target.m_arch.m_pointer_bits));
+     Cfg_SetValue("target_endian", g_target.m_arch.m_big_endian ? "big" : "little");
+     Cfg_SetValue("target_arch", g_target.m_arch.m_name);
+-    Cfg_SetValue("target_abi", "llvm"); // This is a lie, but hopefully works?
++    // `llvm` on windows-gnu means the llvm-mingw toolchain (with libunwind), and here it's GCC
++    Cfg_SetValue("target_abi", g_target.m_family == "windows" ? "" : "llvm"); // This is a lie, but hopefully works?
+     if(g_target.m_arch.m_atomics.u8)    { Cfg_SetValue("target_has_atomic", "8"  ); Cfg_SetValue("target_has_atomic_load_store", "8"  ); Cfg_SetValue("target_has_atomic_equal_alignment", "8"  ); }
+     if(g_target.m_arch.m_atomics.u16)   { Cfg_SetValue("target_has_atomic", "16" ); Cfg_SetValue("target_has_atomic_load_store", "16" ); Cfg_SetValue("target_has_atomic_equal_alignment", "16" ); }
+     if(g_target.m_arch.m_atomics.u32)   { Cfg_SetValue("target_has_atomic", "32" ); Cfg_SetValue("target_has_atomic_load_store", "32" ); Cfg_SetValue("target_has_atomic_equal_alignment", "32"); }
+diff --git a/tools/minicargo/build.cpp b/tools/minicargo/build.cpp
+index 495438a..5dd96e6 100644
+--- a/tools/minicargo/build.cpp
++++ b/tools/minicargo/build.cpp
+@@ -1071,8 +1071,8 @@ RunnableJob Job_Codegen::start()
+     const auto* exe = getenv("SHELL");
+     args.push_back("-c");
+     args.push_back(std::move(line));
+-    StringListKV    env;
+     #endif
++    StringListKV    env;
+     return RunnableJob(exe, std::move(args), std::move(env), helpers::path());
+ }
+ bool Job_Codegen::complete(bool was_successful)
+diff --git a/tools/minicargo/file_timestamp.h b/tools/minicargo/file_timestamp.h
+index 9ad698b..cb0db7f 100644
+--- a/tools/minicargo/file_timestamp.h
++++ b/tools/minicargo/file_timestamp.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <cstdint>
+ #include <path.h>
+ 
+ class Timestamp

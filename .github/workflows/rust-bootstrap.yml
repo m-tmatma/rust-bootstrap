@@ -17,6 +17,7 @@ on:
         type: string
         default: ""
   push:
+    branches-ignore: [windows-mrustc]   # has its own workflow
 
 permissions:
   contents: read

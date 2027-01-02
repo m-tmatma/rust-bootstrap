@@ -1,0 +1,24 @@
+--- a/library/windows_targets/Cargo.toml	2025-09-15 00:05:11.000000000 +0900
++++ b/library/windows_targets/Cargo.toml	2027-01-01 13:11:03.403380305 +0900
+@@ -9,6 +9,9 @@
+ bench = false
+ doc = false
+ 
++[dependencies]
++core = { path = "../core" }
++
+ [features]
+ # Enable using raw-dylib for Windows imports.
+ # This will eventually be the default.
+--- a/library/windows_targets/src/lib.rs	2025-09-15 00:05:11.000000000 +0900
++++ b/library/windows_targets/src/lib.rs	2027-01-01 13:11:03.403360546 +0900
+@@ -3,9 +3,7 @@
+ //! This is a simple wrapper around an `extern` block with a `#[link]` attribute.
+ //! It's very roughly equivalent to the windows-targets crate.
+ #![no_std]
+-#![no_core]
+ #![feature(decl_macro)]
+-#![feature(no_core)]
+ 
+ pub macro link_raw_dylib {
+     ($library:literal $abi:literal $($link_name:literal)? $(#[$doc:meta])? fn $($function:tt)*) => (

@@ -1,0 +1,131 @@
+# .github/workflows/mrustc-windows.yml
+# Build Rust 1.90.0 on Windows with mrustc (written in C++), without using any Rust
+# binaries or anything built on Linux.
+#
+# mrustc itself and the C code it generates are built with MinGW GCC, so this makes a
+# x86_64-pc-windows-gnu toolchain. That can then be used to build the MSVC version.
+#
+# Experimental: covers the standard library, and rustc without LLVM.
+name: mrustc-windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-mrustc]
+
+permissions:
+  contents: read
+
+env:
+  # mrustc v0.12.0
+  MRUSTC_COMMIT: 2d14b09a7e75166bec4413f48f61e3b3cd4de8ca
+  RUSTC_VERSION: 1.90.0
+  MRUSTC_TARGET_VER: "1.90"
+  RUST_KEY_FPR: 108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE
+
+jobs:
+  rustc:
+    runs-on: windows-2025
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Keep LF line endings
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git make patch tar curl gnupg
+            mingw-w64-x86_64-gcc mingw-w64-x86_64-zlib
+
+      - name: Fetch and patch mrustc
+        run: |
+          git init -q mrustc && cd mrustc
+          git fetch -q --depth 1 https://github.com/thepowersgang/mrustc "$MRUSTC_COMMIT"
+          git checkout -q FETCH_HEAD
+          git apply ../windows/patches/mrustc-0.12.0-windows.patch
+
+      - name: Build mrustc
+        working-directory: mrustc
+        run: |
+          gcc --version
+          # Deeply nested code needs more than the default 2MB stack
+          make -j"$(nproc)" OS=Windows_NT LINKFLAGS_EXTRA="-static -s -Wl,--stack,67108864" bin/mrustc.exe
+          make -j"$(nproc)" OS=Windows_NT LINKFLAGS_EXTRA="-static -s" -C tools/minicargo
+          ls -l bin
+
+      - name: Fetch and patch the rustc source
+        working-directory: mrustc
+        run: |
+          base=https://static.rust-lang.org
+          src="rustc-$RUSTC_VERSION-src.tar.gz"
+          curl -fsSL --retry 3 -O "$base/dist/$src" -O "$base/dist/$src.asc"
+          curl -fsSL --retry 3 "$base/rust-key.gpg.ascii" | gpg --batch --import
+          gpg --batch --status-fd 1 --verify "$src.asc" "$src" | tee verify.txt
+          grep -E "^\[GNUPG:\] VALIDSIG .*$RUST_KEY_FPR" verify.txt
+          make OS=Windows_NT OUTDIR_SUF="-$RUSTC_VERSION" RUSTCSRC
+          patch -p1 -d "rustc-$RUSTC_VERSION-src" < ../windows/patches/rustc-1.90.0-windows.patch
+          make -f minicargo.mk OS=Windows_NT OUTDIR_SUF="-$RUSTC_VERSION" "rustc-$RUSTC_VERSION-src/mrustc-stdlib/Cargo.toml"
+
+      - name: Build the standard library
+        working-directory: mrustc
+        env:
+          STD_ENV_ARCH: x86_64
+        run: |
+          src="rustc-$RUSTC_VERSION-src"
+          args=(--vendor-dir "$src/vendor" --manifest-overrides "rustc-$RUSTC_VERSION-overrides.toml"
+                --output-dir "output-$RUSTC_VERSION" -j "$(nproc)")
+          bin/minicargo.exe "${args[@]}" --script-overrides "script-overrides/stable-$RUSTC_VERSION-windows/" "$src/mrustc-stdlib/"
+          bin/minicargo.exe "${args[@]}" lib/libproc_macro
+
+      - name: Test the standard library
+        working-directory: mrustc
+        run: |
+          bin/mrustc.exe ../windows/tests/std-smoke.rs -o std-smoke.exe -L "output-$RUSTC_VERSION" --edition 2021 -O -C panic=unwind > std-smoke.log 2>&1 ||
+            { tail -50 std-smoke.log; exit 1; }
+          ./std-smoke.exe | tee out.txt
+          grep -q '^caught true' out.txt
+          grep -q '^child Some(7)' out.txt
+
+      - name: Build rustc (without LLVM)
+        working-directory: mrustc
+        env:
+          CFG_COMPILER_HOST_TRIPLE: x86_64-pc-windows-gnu
+          CFG_RELEASE: 1.90.0
+          CFG_RELEASE_CHANNEL: stable
+          CFG_VERSION: 1.90.0-stable-mrustc
+          CFG_PREFIX: mrustc
+          CFG_LIBDIR_RELATIVE: lib
+          REAL_LIBRARY_PATH_VAR: PATH
+          RUSTC_INSTALL_BINDIR: bin
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          src="rustc-$RUSTC_VERSION-src"
+          # MinGW doesn't have import libraries for these. Empty ones are enough, as all of the
+          # imports are also in the import library from the vendored `windows_x86_64_gnu` crate.
+          for lib in api-ms-win-core-{errorhandling-l1-1-3,file-fromapp-l1-1-0,handle-l1-1-0,ioring-l1-1-0} \
+                     api-ms-win-core-{libraryloader-l2-1-0,util-l1-1-1,winrt-error-l1-1-0,winrt-l1-1-0,wow64-l1-1-1} \
+                     api-ms-win-security-base-l1-2-2 bcp47mrm elscore icuin icuuc rtworkq \
+                     winapi_{gdi32,kernel32,msimg32,opengl32,winspool}; do
+            [ -e "$MINGW_PREFIX/lib/lib$lib.a" ] || ar crs "output-$RUSTC_VERSION/lib$lib.a"
+          done
+          bin/minicargo.exe "$src/compiler/rustc" --vendor-dir "$src/vendor" \
+            --manifest-overrides "rustc-$RUSTC_VERSION-overrides.toml" \
+            --output-dir "output-$RUSTC_VERSION/rustc-build" -L "output-$RUSTC_VERSION" -j "$(nproc)"
+          "output-$RUSTC_VERSION/rustc-build/rustc_main.exe" --version
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mrustc-windows-logs
+          path: |
+            mrustc/output-*/*_dbg.txt
+            mrustc/output-*/rustc-build/*_dbg.txt
